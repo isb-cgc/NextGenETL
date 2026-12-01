@@ -42,6 +42,172 @@ YAML_HEADERS = ('params', 'steps')
 TableParams = dict[str, Union[str, list[str], dict[str, str]]]
 TableIDList = list[dict[str, str]]
 
+#######################################################################################################################
+
+def table_compare_intersect_wjrl():
+
+    query_new = """
+        SELECT column_name
+        FROM `isb-project-zero.cda_gdc_metadata`.INFORMATION_SCHEMA.COLUMNS 
+        WHERE table_name = 'r45_aliquot2caseIDmap'
+        """
+
+    query_old = """
+        SELECT column_name
+        FROM `isb-cgc-bq.GDC_case_file_metadata_versioned`.INFORMATION_SCHEMA.COLUMNS 
+        WHERE table_name = 'aliquot2caseIDmap_r44'
+        """
+
+    new_columns = set()
+    new_column_result = query_and_retrieve_result(query_new)
+    for arow in new_column_result:
+        new_columns.add(arow[0])
+
+    old_columns = set()
+    old_column_result = query_and_retrieve_result(query_old)
+    for arow in old_column_result:
+        old_columns.add(arow[0])
+
+    common_columns = new_columns.intersection(old_columns)
+    return sorted(list(common_columns))
+
+#######################################################################################################################
+
+def list_aliquot_stats_gdc_wjrl(non_null_aliquot):
+
+    if non_null_aliquot:
+        not_token = "NOT"
+        aliquot_key = ", aliquot_gdc_id"
+        nl_aliquot_join_added = "(newLines.aliquot_gdc_id = added.aliquot_gdc_id) AND"
+        ol_aliquot_join_removed = "(oldLines.aliquot_gdc_id = removed.aliquot_gdc_id) AND"
+        nl_aliquot_join_shared = "(newLines.aliquot_gdc_id = shared.aliquot_gdc_id) AND"
+        ol_aliquot_join_shared = "(oldLines.aliquot_gdc_id = shared.aliquot_gdc_id) AND"
+    else:
+        not_token = ""
+        aliquot_key = ""
+        nl_aliquot_join_added = ""
+        ol_aliquot_join_removed = ""
+        nl_aliquot_join_shared = ""
+        ol_aliquot_join_shared = ""
+
+    cols = table_compare_intersect_wjrl()
+    compare_fields = ', newLines.'.join(cols)
+    new_compare_fields = 'newLines.' + compare_fields
+    compare_fields = ', oldLines.'.join(cols)
+    old_compare_fields = 'oldLines.' + compare_fields
+
+    #group_and_report = "sample_type_name"
+    group_and_report = "sample_type_name, tissue_type, specimen_type, tumor_descriptor"
+
+
+    query = f'''
+            WITH newLines AS (SELECT *
+                              FROM `isb-project-zero.cda_gdc_metadata.r45_aliquot2caseIDmap` 
+                              WHERE aliquot_gdc_id IS {not_token} NULL), 
+                 oldLines AS (SELECT * 
+                              FROM `isb-cgc-bq.GDC_case_file_metadata_versioned.aliquot2caseIDmap_r44`
+                              WHERE aliquot_gdc_id IS {not_token} NULL), 
+                 newKeys AS (SELECT sample_gdc_id, portion_gdc_id{aliquot_key} FROM newLines), 
+                 oldKeys AS (SELECT sample_gdc_id, portion_gdc_id{aliquot_key} FROM oldLines), 
+                 added AS (SELECT * FROM newKeys EXCEPT DISTINCT SELECT * FROM oldKeys), 
+                 removed AS (SELECT * FROM oldKeys EXCEPT DISTINCT SELECT * FROM newKeys), 
+                 shared AS (SELECT * FROM newKeys INTERSECT DISTINCT SELECT * FROM oldKeys), 
+                 added_details AS (SELECT project_id, {group_and_report}
+                                   FROM newLines JOIN added ON 
+                                   (newLines.sample_gdc_id = added.sample_gdc_id) AND
+                                   {nl_aliquot_join_added}
+                                   (newLines.portion_gdc_id = added.portion_gdc_id)),
+                 removed_details AS (SELECT project_id, {group_and_report}
+                                    FROM oldLines JOIN removed ON
+                                    (oldLines.sample_gdc_id = removed.sample_gdc_id) AND
+                                    {ol_aliquot_join_removed}
+                                    (oldLines.portion_gdc_id = removed.portion_gdc_id)),
+                 full_new_shared AS (SELECT {new_compare_fields} 
+                                    FROM newLines JOIN shared ON
+                                    (newLines.sample_gdc_id = shared.sample_gdc_id) AND
+                                    {nl_aliquot_join_shared}
+                                    (newLines.portion_gdc_id = shared.portion_gdc_id)),
+                 full_old_shared AS (SELECT {old_compare_fields}
+                                    FROM oldLines JOIN shared ON
+                                    (oldLines.sample_gdc_id = shared.sample_gdc_id) AND
+                                    {ol_aliquot_join_shared}
+                                    (oldLines.portion_gdc_id = shared.portion_gdc_id)),
+                 changes_new as (SELECT * FROM full_new_shared EXCEPT DISTINCT SELECT * from full_old_shared), 
+                 changes_old as (SELECT * FROM full_old_shared EXCEPT DISTINCT SELECT * from full_new_shared),
+                 changed_details_new AS (SELECT project_id, {group_and_report} FROM changes_new)
+
+            '''
+
+    query_logger = logging.getLogger("query_logger")
+    logger = logging.getLogger("base_script")
+
+
+
+    added_count_query = query + "SELECT COUNT(*) AS count FROM added"
+
+    #query_logger.info("added_count_query")
+    #query_logger.info(added_count_query)
+    row_result = query_and_retrieve_result(added_count_query)
+    if row_result is None or row_result.total_rows == 0:
+        logger.info(f"Added = 0")
+    else:
+        logger.info(f"Added = {next(row_result)[0]}")
+
+        added_details_query = query + f"SELECT COUNT(*) as count, project_id, {group_and_report} FROM added_details group by project_id, {group_and_report}"
+        #query_logger.info("added_details_query")
+        #query_logger.info(added_details_query)
+        row_result = query_and_retrieve_result(added_details_query)
+        for row in row_result:
+            #logger.info(f"{row[0]}  {row[1]}    {row[2]}")
+            logger.info(f"{row[0]}  {row[1]}    {row[2]}    {row[3]}    {row[4]}    {row[5]}")
+
+
+    removed_count_query = query + "SELECT COUNT(*) AS count FROM removed"
+    #query_logger.info("removed_count_query")
+    #query_logger.info(removed_count_query)
+    row_result = query_and_retrieve_result(removed_count_query)
+    if row_result is None or row_result.total_rows == 0:
+        logger.info(f"Removed = 0")
+    else:
+        logger.info(f"Removed = {next(row_result)[0]}")
+
+        removed_details_query = query + f"SELECT COUNT(*) as count, project_id, {group_and_report} FROM removed_details group by project_id, {group_and_report}"
+        #query_logger.info("removed_details_query")
+        #query_logger.info(removed_details_query)
+        row_result = query_and_retrieve_result(removed_details_query)
+        for row in row_result:
+            #logger.info(f"{row[0]}  {row[1]}    {row[2]}")
+            logger.info(f"{row[0]}  {row[1]}    {row[2]}    {row[3]}    {row[4]}    {row[5]}")
+
+    changed_count_query = query + "SELECT COUNT(*) AS count FROM changes_new"
+
+    #query_logger.info("changed_count_query")
+    #query_logger.info(changed_count_query)
+    row_result = query_and_retrieve_result(changed_count_query)
+    if row_result is None or row_result.total_rows == 0:
+        logger.info(f"Changed = 0")
+    else:
+        logger.info(f"Changed = {next(row_result)[0]}")
+
+    changed_details_query = query + f"SELECT COUNT(*) as count, project_id, {group_and_report} FROM changed_details_new group by project_id, {group_and_report}"
+    #query_logger.info("changed_details_query")
+    #query_logger.info(changed_details_query)
+    row_result = query_and_retrieve_result(changed_details_query)
+    for row in row_result:
+        #logger.info(f"{row[0]}  {row[1]}    {row[2]}")
+        logger.info(f"{row[0]}  {row[1]}    {row[2]}    {row[3]}    {row[4]}    {row[5]}")
+
+    return # added_count, removed_count
+
+
+#######################################################################################################################
+
+
+
+
+
+
+
 
 def list_added_or_removed_rows_aliquot_gdc(select_table_id: str, join_table_id: str, table_params: TableParams):
     def make_added_or_removed_record_query():
@@ -1118,11 +1284,11 @@ def compare_tables(table_type: str, table_params: TableParams, table_id_list: Ta
 
     for table_ids in table_id_list:
         # table_base_name only defined for metadata tables, so otherwise we'll output the source table
-        asterisks = '*' * 25
+        asterisks = '*' * 60
         if table_params['data_type'] == 'metadata':
-            logger.info(f"{asterisks}\nComparing tables for {table_params['table_base_name']}!")
+            logger.info(f"{asterisks}\n{asterisks}\nComparing tables for {table_params['table_base_name']}!")
         else:
-            logger.info(f"{asterisks}\nComparing tables for {table_ids['source']}!")
+            logger.info(f"{asterisks}\n{asterisks}\nComparing tables for {table_ids['source']}!")
 
         modified_table_params = dict()
 
